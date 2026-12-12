@@ -1,0 +1,469 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create the app
+        run: |
+          npx create-expo-app@latest app --template blank --yes
+          cd app
+          npx expo install react-native-paper react-native-safe-area-context @expo/vector-icons @react-native-async-storage/async-storage expo-font @expo-google-fonts/nunito @expo-google-fonts/jetbrains-mono
+          node -e "const j=require('./app.json');j.expo.name='Teflon';j.expo.userInterfaceStyle='dark';j.expo.android={package:'com.teflon.studio'};require('fs').writeFileSync('app.json',JSON.stringify(j,null,2))"
+          cat > App.js << 'EOF'
+          import React, { useState, useEffect, useMemo } from 'react';
+          import { View, ScrollView, TextInput, StyleSheet, Share, Pressable, Alert, Linking, ToastAndroid, Vibration } from 'react-native';
+          import { PaperProvider, BottomNavigation, Text, Card, Chip, FAB, MD3DarkTheme, configureFonts } from 'react-native-paper';
+          import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+          import AsyncStorage from '@react-native-async-storage/async-storage';
+          import { useFonts } from 'expo-font';
+          import * as NU from '@expo-google-fonts/nunito';
+          import * as JB from '@expo-google-fonts/jetbrains-mono';
+
+          const F = 'Nunito', M = 'Mono';
+
+          // ===== TEFLON CORE (Lisp-shaped, runs on JavaScript) =====
+          const tok = s => s.match(/;[^\n]*|[()\[\]{}]|"(?:\\.|[^"\\])*"|[^\s()\[\]{}";]+/g) || [];
+          const CL = { '(': ')', '[': ']', '{': '}' };
+          const parse = src => {
+            const t = tok(src).filter(x => x[0] !== ';');
+            let i = 0;
+            const rd = () => {
+              if (i >= t.length) throw new Error('unexpected end of code');
+              const x = t[i++];
+              if (CL[x]) {
+                const items = [];
+                while (t[i] !== CL[x]) {
+                  if (i >= t.length) throw new Error('missing ' + CL[x]);
+                  items.push(rd());
+                }
+                i++;
+                return { t: 'list', items, k: x };
+              }
+              if (x === ')' || x === ']' || x === '}') throw new Error('unexpected ' + x);
+              if (x[0] === '"') return { t: 'str', v: x.slice(1, -1).replace(/\\n/g, '\n').replace(/\\"/g, '"') };
+              if (!isNaN(x)) return { t: 'num', v: +x };
+              if (x === 'true' || x === 'false') return { t: 'lit', v: x === 'true' };
+              if (x === 'nil') return { t: 'lit', v: null };
+              return { t: 'sym', v: x };
+            };
+            const out = [];
+            while (i < t.length) out.push(rd());
+            return out;
+          };
+
+          const fmt = v => v === null || v === undefined ? 'nil'
+            : typeof v === 'function' ? '<fn>'
+            : Array.isArray(v) ? '[' + v.map(fmt).join(' ') + ']'
+            : typeof v === 'object' ? '{' + Object.entries(v).map(([k, x]) => k + ' ' + fmt(x)).join(' ') + '}'
+            : typeof v === 'string' ? JSON.stringify(v) : String(v);
+          const show = v => typeof v === 'string' ? v : fmt(v);
+
+          let steps = 0;
+          const mk = (params, body, e) => (...args) => {
+            const ne = { v: {}, p: e };
+            params.forEach((p, i) => { ne.v[p.v] = args[i]; });
+            let r = null;
+            body.forEach(b => { r = ev(b, ne); });
+            return r;
+          };
+          const ev = (n, e) => {
+            if (++steps > 300000) throw new Error('step limit hit (infinite loop?)');
+            if (n.t === 'num' || n.t === 'str' || n.t === 'lit') return n.v;
+            if (n.t === 'sym') {
+              for (let sc = e; sc; sc = sc.p) if (n.v in sc.v) return sc.v[n.v];
+              throw new Error('unknown name: ' + n.v);
+            }
+            if (n.k === '[') return n.items.map(x => ev(x, e));
+            if (n.k === '{') {
+              const o = {};
+              for (let i = 0; i < n.items.length; i += 2) {
+                const k = n.items[i];
+                o[k.t === 'sym' ? k.v : show(ev(k, e))] = ev(n.items[i + 1], e);
+              }
+              return o;
+            }
+            const [h, ...a] = n.items;
+            if (!h) return null;
+            if (h.t === 'sym') {
+              switch (h.v) {
+                case 'def': {
+                  if (a[0].t === 'list') { const [nm, ...ps] = a[0].items; e.v[nm.v] = mk(ps, a.slice(1), e); return null; }
+                  e.v[a[0].v] = ev(a[1], e); return null;
+                }
+                case 'set': {
+                  for (let sc = e; sc; sc = sc.p) if (a[0].v in sc.v) { sc.v[a[0].v] = ev(a[1], e); return null; }
+                  throw new Error('unknown name: ' + a[0].v);
+                }
+                case 'fn': return mk(a[0].items, a.slice(1), e);
+                case 'if': return ev(a[0], e) ? ev(a[1], e) : (a[2] ? ev(a[2], e) : null);
+                case 'cond': {
+                  for (let i = 0; i < a.length; i += 2) if ((a[i].t === 'sym' && a[i].v === 'else') || ev(a[i], e)) return ev(a[i + 1], e);
+                  return null;
+                }
+                case 'while': while (ev(a[0], e)) a.slice(1).forEach(x => ev(x, e)); return null;
+                case 'do': { let r = null; a.forEach(x => { r = ev(x, e); }); return r; }
+                case 'let': {
+                  const ne = { v: {}, p: e };
+                  const b = a[0].items;
+                  for (let i = 0; i < b.length; i += 2) ne.v[b[i].v] = ev(b[i + 1], ne);
+                  let r = null;
+                  a.slice(1).forEach(x => { r = ev(x, ne); });
+                  return r;
+                }
+                case 'and': { let r = true; for (const x of a) { r = ev(x, e); if (!r) return r; } return r; }
+                case 'or': { let r = false; for (const x of a) { r = ev(x, e); if (r) return r; } return r; }
+              }
+            }
+            const f = ev(h, e);
+            if (typeof f !== 'function') throw new Error('not a function: ' + (h.v !== undefined ? h.v : '?'));
+            return f(...a.map(x => ev(x, e)));
+          };
+          const mkG = out => ({
+            p: null,
+            v: {
+              '+': (...a) => a.reduce((x, y) => x + y, 0),
+              '-': (a, ...r) => r.length ? r.reduce((x, y) => x - y, a) : -a,
+              '*': (...a) => a.reduce((x, y) => x * y, 1),
+              '/': (a, b) => a / b, '%': (a, b) => a % b,
+              '=': (a, b) => JSON.stringify(a) === JSON.stringify(b),
+              '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
+              not: a => !a, list: (...a) => a, len: a => a.length, first: a => a[0], rest: a => a.slice(1), nth: (a, i) => a[i],
+              push: (a, x) => [...a, x], concat: (...a) => [].concat(...a), slice: (a, i, j) => a.slice(i, j),
+              reverse: a => [...a].reverse(), sort: a => [...a].sort((x, y) => x > y ? 1 : x < y ? -1 : 0),
+              range: (a, b) => Array.from({ length: Math.max(0, b - a) }, (_, i) => a + i),
+              map: (f, a) => a.map(x => f(x)), filter: (f, a) => a.filter(x => f(x)),
+              reduce: (f, a, i) => a.reduce((x, y) => f(x, y), i),
+              each: (f, a) => { a.forEach(x => f(x)); return null; },
+              get: (o, k) => o[k], put: (o, k, v) => ({ ...o, [k]: v }), keys: o => Object.keys(o), vals: o => Object.values(o),
+              has: (o, k) => (Array.isArray(o) || typeof o === 'string') ? o.includes(k) : k in o,
+              str: (...a) => a.map(show).join(''),
+              print: (...a) => { out.push(a.map(show).join(' ')); return null; },
+              join: (a, d) => a.map(show).join(d), split: (s, d) => s.split(d), replace: (s, a, b) => s.split(a).join(b),
+              upper: x => x.toUpperCase(), lower: x => x.toLowerCase(), num: x => +x,
+              type: v => Array.isArray(v) ? 'list' : v === null ? 'nil' : typeof v === 'object' ? 'map' : typeof v === 'function' ? 'fn' : typeof v,
+              abs: Math.abs, sqrt: Math.sqrt, pow: Math.pow, floor: Math.floor, ceil: Math.ceil, round: Math.round,
+              min: Math.min, max: Math.max, rand: () => Math.random(), pi: Math.PI, now: () => Date.now(),
+              toast: m => { ToastAndroid.show(show(m), ToastAndroid.SHORT); return null; },
+              vibrate: ms => { Vibration.vibrate(ms || 200); return null; },
+              alert: (t, m) => { Alert.alert(show(t), m === undefined ? '' : show(m)); return null; },
+              open: u => { Linking.openURL(u).catch(() => {}); return null; },
+              share: m => { Share.share({ message: show(m) }); return null; },
+            },
+          });
+          const runTf = code => {
+            const out = []; const t0 = Date.now(); steps = 0;
+            let val = null, err = null;
+            try { const ast = parse(code); const g = mkG(out); ast.forEach(n => { val = ev(n, g); }); }
+            catch (e) { err = e.message; }
+            return { out, err, val, ms: Date.now() - t0 };
+          };
+          const stats = ast => {
+            let nodes = 0, depth = 0; const heads = {};
+            const w = (n, d) => {
+              nodes++; depth = Math.max(depth, d);
+              if (n.t === 'list') {
+                const h = n.items[0];
+                if (h && h.t === 'sym' && n.k === '(') heads[h.v] = (heads[h.v] || 0) + 1;
+                n.items.forEach(x => w(x, d + 1));
+              }
+            };
+            ast.forEach(n => w(n, 1));
+            return { nodes, depth, heads, forms: ast.length };
+          };
+
+          const EX = [
+            { n: 'Hello', c: ['; squares of 1..5', '(print "Hello from Teflon")', '(def (sq x) (* x x))', '(print (map sq (range 1 6)))'].join('\n') },
+            { n: 'Fibonacci', c: ['(def (fib n)', '  (if (< n 2)', '    n', '    (+ (fib (- n 1)) (fib (- n 2)))))', '(print (map fib (range 0 15)))'].join('\n') },
+            { n: 'Loop+Map', c: ['(def total 0)', '(def i 1)', '(while (<= i 10)', '  (set total (+ total i))', '  (set i (+ i 1)))', '(print "total" total)', '(def me {name "Teflon" kind "AI-first"})', '(print me (get me "name"))'].join('\n') },
+            { n: 'Android', c: ['(toast "Hi from Teflon")', '(vibrate 300)', '(alert "Teflon" "Running natively")'].join('\n') },
+          ];
+          const KEYS = [['( )', '(|)'], ['[ ]', '[|]'], ['{ }', '{|}'], ['" "', '"|"'], [';', ';'], ['def', '(def |)'], ['fn', '(fn [|] )'], ['if', '(if | )'], ['let', '(let [|] )'], ['print', '(print |)']];
+          const SPEC = 'Write code in Teflon, a Lisp-like language. Everything is (head arg ...). Lists [1 2 3], maps {name "x" age 3}, strings "x", literals true false nil, comments start with ;. Forms: (def name val) (def (name a b) body...) (fn [a b] body...) (if c yes no) (cond c1 v1 c2 v2 else v3) (let [x 1 y 2] body...) (do a b) (and a b) (or a b) (set x v) (while c body...). Builtins: + - * / % = < > <= >= not list len first rest nth push concat slice sort reverse range(a,b exclusive) map(f,l) filter(f,l) reduce(f,l,init) each(f,l) get put keys vals has str print join split replace upper lower num type abs sqrt pow floor ceil round min max rand pi now. Android: toast vibrate alert open share. Reply with code only.';
+          const GUIDE = [
+            ['Shape', 'Everything is (head arg arg). One shape, zero exceptions, so AIs never misparse it.'],
+            ['Define', '(def x 5)\n(def (add a b) (+ a b))\n(fn [a] (* a 2))'],
+            ['Decide', '(if c yes no)\n(cond c1 v1 c2 v2 else v3)\n(and a b)  (or a b)'],
+            ['Loop', '(while c body...)\n(set x newval)\n(let [a 1] body)  (do a b)'],
+            ['Data', '[1 2 3]   {name "Ann" age 3}\n"text"  true false nil'],
+            ['Lists', 'map filter reduce each range\nlen first rest nth push concat\nslice sort reverse has'],
+            ['Maps', '(get m "k")  (put m "k" v)\nkeys vals has'],
+            ['Text', 'str print join split replace\nupper lower num type'],
+            ['Math', '+ - * / % = < > <= >= not\nabs sqrt pow floor ceil round\nmin max rand pi now'],
+            ['Android', '(toast "hi")  (vibrate 200)\n(alert "title" "msg")\n(open "https://...")  (share "text")'],
+          ];
+          const SPECIAL = ['def', 'fn', 'if', 'let', 'do', 'and', 'or', 'set', 'while', 'cond'];
+
+          // ===== UI =====
+          const theme = {
+            ...MD3DarkTheme,
+            fonts: configureFonts({ config: { fontFamily: F } }),
+            colors: {
+              ...MD3DarkTheme.colors,
+              primary: '#b8a4ff', onPrimary: '#2b1a66',
+              primaryContainer: '#4a3a8c', onPrimaryContainer: '#e6deff',
+              secondaryContainer: '#4a3a8c', onSecondaryContainer: '#ffffff',
+              background: '#0f0d17', surface: '#1a1726',
+              elevation: { ...MD3DarkTheme.colors.elevation, level2: '#221e33', level3: '#272238' },
+            },
+          };
+          const PAL = ['#3b2f6b', '#1f4d5c', '#5c3a1f', '#4a2740', '#2a4d2f'];
+          const LEAF = { num: '#ffb86b', str: '#8be28b', sym: '#9cc2ff', lit: '#f78fb3' };
+
+          const Head = ({ t, sub }) => (
+            <View style={s.head}>
+              <Text variant="headlineLarge" style={s.h1}>{t}</Text>
+              <Text variant="bodyMedium" style={s.sub}>{sub}</Text>
+            </View>
+          );
+          const Bub = ({ label, tag, onPress, tone = '#4a3a8c' }) => (
+            <Pressable onPress={onPress} style={({ pressed }) => [s.pill, { backgroundColor: tone, opacity: pressed ? 0.75 : 1 }]}>
+              <Text style={s.pillT}>{label}</Text>
+              {tag ? <View style={s.mini}><Text style={s.miniT}>{tag}</Text></View> : null}
+            </Pressable>
+          );
+          const Lens = ({ code }) => {
+            const parts = code.match(/;[^\n]*|"(?:\\.|[^"\\])*"|[()\[\]{}]|\s+|[^\s()\[\]{}";]+/g) || [];
+            const col = p => p[0] === ';' ? '#6f6a8f' : p[0] === '"' ? '#8be28b' : /^[()\[\]{}]$/.test(p) ? '#8a82b8'
+              : p.trim() === '' ? null : !isNaN(p) ? '#ffb86b' : SPECIAL.includes(p) ? '#f78fb3' : '#9cc2ff';
+            return <Text selectable style={s.lens}>{parts.map((p, i) => <Text key={i} style={{ color: col(p) || undefined }}>{p}</Text>)}</Text>;
+          };
+          const Node = ({ n, d }) => {
+            if (n.t !== 'list') {
+              const c = LEAF[n.t];
+              const label = n.t === 'str' ? '"' + n.v + '"' : (n.v === null ? 'nil' : String(n.v));
+              return (<View style={[s.leaf, { borderColor: c }]}><Text style={{ color: c, fontFamily: M }}>{label}</Text></View>);
+            }
+            const [h, ...rest] = n.items;
+            const hd = n.k === '(' && h && h.t === 'sym';
+            return (
+              <View style={[s.bub, { backgroundColor: PAL[d % PAL.length] }]}>
+                <View style={s.tag}><Text style={s.tagT}>{hd ? h.v : (n.k === '[' ? '[ ]' : n.k === '{' ? '{ }' : '( )')}</Text></View>
+                <View style={s.kids}>
+                  {(hd ? rest : n.items).map((x, i) => <Node key={i} n={x} d={d + 1} />)}
+                </View>
+              </View>
+            );
+          };
+
+          const Write = ({ code, setCode, run, st, saved, persist }) => {
+            const [name, setName] = useState('');
+            const [sel, setSel] = useState({ start: 0, end: 0 });
+            const [force, setForce] = useState(null);
+            const ins = tx => {
+              const i = tx.indexOf('|'), t = tx.replace('|', '');
+              const a = Math.min(sel.start, code.length), b = Math.min(sel.end, code.length);
+              const p = a + (i < 0 ? t.length : i);
+              setCode(code.slice(0, a) + t + code.slice(b));
+              setSel({ start: p, end: p }); setForce({ start: p, end: p });
+            };
+            return (
+              <SafeAreaView edges={['top']} style={s.fill}>
+                <ScrollView contentContainerStyle={s.pad} keyboardShouldPersistTaps="handled">
+                  <Head t="Teflon" sub="the language built for AIs" />
+                  <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
+                    {EX.map(e => <Chip key={e.n} style={s.chip} onPress={() => setCode(e.c)}>{e.n}</Chip>)}
+                  </ScrollView>
+                  <View style={s.editor}>
+                    <TextInput value={code} onChangeText={t => { setForce(null); setCode(t); }}
+                      onSelectionChange={e => { setSel(e.nativeEvent.selection); setForce(null); }}
+                      selection={force || undefined} multiline autoCapitalize="none" autoCorrect={false}
+                      spellCheck={false} textAlignVertical="top" style={s.input} placeholder="(print ...)" placeholderTextColor="#776f99" />
+                  </View>
+                  <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }}>
+                    {KEYS.map(([l, t]) => <Pressable key={l} onPress={() => ins(t)} style={s.key}><Text style={s.keyT}>{l}</Text></Pressable>)}
+                  </ScrollView>
+                  <Text style={s.stat}>~{Math.ceil(code.length / 4)} tokens  |  {st.forms} forms  |  {st.nodes} nodes  |  depth {st.depth}</Text>
+                  <View style={s.row}>
+                    <Bub label="Share" tag="AI" onPress={() => Share.share({ message: code })} />
+                    <Bub label="Clear" tag="del" tone="#5c2a3a" onPress={() => setCode('')} />
+                  </View>
+                  <View style={s.saveRow}>
+                    <TextInput value={name} onChangeText={setName} placeholder="name this snippet" placeholderTextColor="#776f99" style={s.nameIn} />
+                    <Bub label="Save" tag="slot" tone="#2f6b4a" onPress={() => { if (name.trim()) { persist({ ...saved, [name.trim()]: code }); setName(''); } }} />
+                  </View>
+                  {Object.keys(saved).length > 0 && <Text style={s.hint}>Tap to load, hold to delete</Text>}
+                  <View style={s.row}>
+                    {Object.keys(saved).map(k => (
+                      <Chip key={k} icon="file-code" style={s.chip} onPress={() => setCode(saved[k])}
+                        onLongPress={() => { const c = { ...saved }; delete c[k]; persist(c); }}>{k}</Chip>
+                    ))}
+                  </View>
+                </ScrollView>
+                <FAB icon="play" label="Run" style={s.fab} onPress={run} />
+              </SafeAreaView>
+            );
+          };
+
+          const MapV = ({ code, st }) => {
+            let ast = [], err = null;
+            try { ast = parse(code); } catch (e) { err = e.message; }
+            const tiles = [['Forms', st.forms], ['Nodes', st.nodes], ['Depth', st.depth], ['Tokens', '~' + Math.ceil(code.length / 4)]];
+            return (
+              <SafeAreaView edges={['top']} style={s.fill}>
+                <ScrollView contentContainerStyle={s.pad}>
+                  <Head t="Map" sub="your code as bubbles" />
+                  <View style={s.grid}>
+                    {tiles.map(([k, v]) => (
+                      <Card key={k} style={s.tile}><Card.Content><Text style={s.big}>{v}</Text><Text variant="labelLarge" style={s.sub}>{k}</Text></Card.Content></Card>
+                    ))}
+                  </View>
+                  {err && <Card style={s.err}><Card.Content><Text style={s.mono}>{err}</Text></Card.Content></Card>}
+                  <Text style={s.sec}>Most used forms</Text>
+                  <View style={s.row}>
+                    {Object.entries(st.heads).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => <Chip key={k} style={s.chip}>{k} x{v}</Chip>)}
+                  </View>
+                  <Text style={s.sec}>Colored code</Text>
+                  <Card style={s.card}><Card.Content><Lens code={code} /></Card.Content></Card>
+                  <Text style={s.sec}>Structure</Text>
+                  {ast.map((n, i) => <View key={i} style={{ marginBottom: 10 }}><Node n={n} d={0} /></View>)}
+                </ScrollView>
+              </SafeAreaView>
+            );
+          };
+
+          const RunV = ({ res, run }) => (
+            <SafeAreaView edges={['top']} style={s.fill}>
+              <ScrollView contentContainerStyle={s.pad}>
+                <Head t="Run" sub="console output" />
+                {!res && <Text style={s.sub}>Nothing yet. Hit Run on the Write tab.</Text>}
+                {res && (
+                  <View>
+                    <View style={s.row}>
+                      <Chip icon={res.err ? 'alert-circle' : 'check-circle'} style={s.chip}>{res.err ? 'error' : 'ok'}</Chip>
+                      <Chip icon="timer-outline" style={s.chip}>{res.ms} ms</Chip>
+                    </View>
+                    <Card style={s.term}>
+                      <Card.Content>
+                        {res.out.map((l, i) => <Text selectable key={i} style={s.mono}>{l}</Text>)}
+                        {!res.err && res.val !== null && <Text selectable style={[s.mono, { color: '#ffb86b' }]}>{'-> ' + fmt(res.val)}</Text>}
+                        {res.err && <Text selectable style={[s.mono, { color: '#ff8fa3' }]}>{'x ' + res.err}</Text>}
+                        {!res.out.length && !res.err && res.val === null && <Text style={s.sub}>(no output)</Text>}
+                      </Card.Content>
+                    </Card>
+                  </View>
+                )}
+                <View style={s.row}>
+                  <Bub label="Run again" tag="go" onPress={run} />
+                  {res && <Bub label="Share output" tag="out" tone="#2f6b4a" onPress={() => Share.share({ message: res.out.join('\n') || fmt(res.val) })} />}
+                </View>
+              </ScrollView>
+            </SafeAreaView>
+          );
+
+          const GuideV = () => (
+            <SafeAreaView edges={['top']} style={s.fill}>
+              <ScrollView contentContainerStyle={s.pad}>
+                <Head t="Guide" sub="Teflon cheat sheet" />
+                <View style={s.row}><Bub label="Share spec" tag="AI" onPress={() => Share.share({ message: SPEC })} /></View>
+                {GUIDE.map(([t, c]) => (
+                  <Card key={t} style={s.card}><Card.Content><Text style={s.ct}>{t}</Text><Text style={s.code}>{c}</Text></Card.Content></Card>
+                ))}
+              </ScrollView>
+            </SafeAreaView>
+          );
+
+          export default function App() {
+            const [fl, fe] = useFonts({ Nunito: NU.Nunito_800ExtraBold, Mono: JB.JetBrainsMono_700Bold });
+            const [i, setI] = useState(0);
+            const [code, setCode] = useState(EX[0].c);
+            const [res, setRes] = useState(null);
+            const [saved, setSaved] = useState({});
+            const [ready, setReady] = useState(false);
+            useEffect(() => {
+              (async () => {
+                try {
+                  const c = await AsyncStorage.getItem('tf.code'); if (c !== null) setCode(c);
+                  const sv = await AsyncStorage.getItem('tf.saved'); if (sv) setSaved(JSON.parse(sv));
+                } catch (e) {}
+                setReady(true);
+              })();
+            }, []);
+            useEffect(() => { if (ready) AsyncStorage.setItem('tf.code', code).catch(() => {}); }, [code, ready]);
+            const persist = sv => { setSaved(sv); AsyncStorage.setItem('tf.saved', JSON.stringify(sv)).catch(() => {}); };
+            const st = useMemo(() => {
+              try { return stats(parse(code)); } catch (e) { return { forms: 0, nodes: 0, depth: 0, heads: {} }; }
+            }, [code]);
+            const run = () => { setRes(runTf(code)); setI(2); };
+            const [routes] = useState([
+              { key: 'write', title: 'Write', focusedIcon: 'pencil', unfocusedIcon: 'pencil-outline' },
+              { key: 'map', title: 'Map', focusedIcon: 'graph', unfocusedIcon: 'graph-outline' },
+              { key: 'run', title: 'Run', focusedIcon: 'play-circle', unfocusedIcon: 'play-circle-outline' },
+              { key: 'guide', title: 'Guide', focusedIcon: 'book-open-variant', unfocusedIcon: 'book-open-outline' },
+            ]);
+            const scene = ({ route }) => {
+              if (route.key === 'write') return <Write code={code} setCode={setCode} run={run} st={st} saved={saved} persist={persist} />;
+              if (route.key === 'map') return <MapV code={code} st={st} />;
+              if (route.key === 'run') return <RunV res={res} run={run} />;
+              return <GuideV />;
+            };
+            if (!fl && !fe) return null;
+            return (
+              <SafeAreaProvider>
+                <PaperProvider theme={theme}>
+                  <BottomNavigation navigationState={{ index: i, routes }} onIndexChange={setI} renderScene={scene} />
+                </PaperProvider>
+              </SafeAreaProvider>
+            );
+          }
+
+          const s = StyleSheet.create({
+            fill: { flex: 1, backgroundColor: '#0f0d17' },
+            pad: { padding: 18, paddingBottom: 120 },
+            head: { marginBottom: 14 },
+            h1: { fontFamily: F, color: '#e6deff', fontSize: 38 },
+            sub: { fontFamily: F, color: '#a99fd0' },
+            chip: { marginRight: 8, borderRadius: 20 },
+            editor: { backgroundColor: '#1a1726', borderRadius: 30, padding: 6, borderWidth: 1, borderColor: '#2f2a4a' },
+            input: { minHeight: 260, color: '#f2edff', fontFamily: M, fontSize: 15, padding: 14 },
+            key: { backgroundColor: '#2a2540', borderRadius: 16, paddingHorizontal: 14, paddingVertical: 8, marginRight: 8 },
+            keyT: { color: '#e6deff', fontFamily: M, fontSize: 15 },
+            row: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginVertical: 8 },
+            stat: { fontFamily: F, color: '#a99fd0', marginTop: 10 },
+            saveRow: { flexDirection: 'row', gap: 8, alignItems: 'center', marginTop: 6 },
+            nameIn: { flex: 1, backgroundColor: '#1a1726', borderRadius: 26, paddingHorizontal: 16, height: 46, color: '#f2edff', fontFamily: F, borderWidth: 1, borderColor: '#2f2a4a' },
+            hint: { fontFamily: F, color: '#776f99', marginTop: 8 },
+            pill: { flexDirection: 'row', alignItems: 'center', gap: 8, borderRadius: 26, paddingVertical: 10, paddingLeft: 18, paddingRight: 10 },
+            pillT: { color: '#fff', fontFamily: F, fontSize: 16 },
+            mini: { backgroundColor: 'rgba(255,255,255,0.22)', borderRadius: 12, paddingHorizontal: 8, paddingVertical: 1 },
+            miniT: { color: '#fff', fontFamily: F, fontSize: 11 },
+            fab: { position: 'absolute', right: 18, bottom: 18, borderRadius: 24 },
+            grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 10 },
+            tile: { width: '48%', borderRadius: 26, backgroundColor: '#1f1b2f' },
+            big: { fontSize: 30, fontFamily: F, color: '#b8a4ff' },
+            sec: { fontSize: 20, fontFamily: F, color: '#e6deff', marginTop: 16, marginBottom: 6 },
+            bub: { borderRadius: 22, padding: 8, alignSelf: 'flex-start', maxWidth: '100%' },
+            tag: { alignSelf: 'flex-start', backgroundColor: 'rgba(255,255,255,0.16)', borderRadius: 14, paddingHorizontal: 10, paddingVertical: 2, marginBottom: 6 },
+            tagT: { color: '#fff', fontFamily: M },
+            kids: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+            leaf: { borderWidth: 1.5, borderRadius: 14, paddingHorizontal: 9, paddingVertical: 3 },
+            term: { borderRadius: 28, backgroundColor: '#0a0910' },
+            mono: { color: '#d9ffd9', fontFamily: M, fontSize: 15, marginBottom: 3 },
+            err: { borderRadius: 24, backgroundColor: '#4a1f2a', marginBottom: 10 },
+            card: { borderRadius: 26, backgroundColor: '#1f1b2f', marginBottom: 12 },
+            ct: { fontFamily: F, color: '#e6deff', fontSize: 18, marginBottom: 6 },
+            code: { fontFamily: M, color: '#9cc2ff' },
+            lens: { fontFamily: M, fontSize: 14, color: '#f2edff', lineHeight: 21 },
+          });
+          EOF
+          npx expo prebuild --platform android
+      - name: Build APK
+        run: cd app/android && ./gradlew assembleRelease --no-daemon
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/android/app/build/outputs/apk/release/app-release.apk
