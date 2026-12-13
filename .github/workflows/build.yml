@@ -1,0 +1,711 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Create the app
+        run: |
+          npx create-expo-app@latest app --template blank --yes
+          cd app
+          npm i --no-save sharp || true
+          cat > icon.js << 'ICON'
+          const sharp = require('sharp');
+          const tile = '<rect x="232" y="232" width="560" height="560" rx="150" fill="#fff" fill-opacity="0.10" stroke="#fff" stroke-opacity="0.5" stroke-width="6"/><rect x="342" y="372" width="340" height="86" rx="43" fill="#fff"/><rect x="469" y="372" width="86" height="290" rx="43" fill="#fff"/>';
+          const wrap = inner => '<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024">' + inner + '</svg>';
+          const full = wrap('<rect width="1024" height="1024" fill="#000"/><circle cx="330" cy="300" r="380" fill="#fff" opacity="0.10"/><circle cx="720" cy="760" r="300" fill="#fff" opacity="0.07"/>' + tile);
+          (async () => {
+            await sharp(Buffer.from(full)).png().toFile('assets/icon.png');
+            await sharp(Buffer.from(wrap(tile))).png().toFile('assets/adaptive-icon.png');
+          })();
+          ICON
+          node icon.js || echo "icon skipped"
+          npx expo install react-native-safe-area-context @expo/vector-icons @react-native-async-storage/async-storage expo-font expo-blur expo-linear-gradient expo-status-bar @expo-google-fonts/nunito @expo-google-fonts/jetbrains-mono
+          node -e "const j=require('./app.json');j.expo.name='Teflon';j.expo.userInterfaceStyle='dark';j.expo.backgroundColor='#000000';j.expo.android={package:'com.teflon.studio',adaptiveIcon:{foregroundImage:'./assets/adaptive-icon.png',backgroundColor:'#000000'}};require('fs').writeFileSync('app.json',JSON.stringify(j,null,2))"
+          cat > App.js << 'EOF'
+          import React, { useState, useEffect, useMemo, useRef } from 'react';
+          import { View, Text, ScrollView, TextInput, StyleSheet, Share, Pressable, Alert, Linking, ToastAndroid, Vibration, Keyboard, Animated, Easing } from 'react-native';
+          import { BlurView, BlurTargetView } from 'expo-blur';
+          import { LinearGradient } from 'expo-linear-gradient';
+          import { StatusBar } from 'expo-status-bar';
+          import { MaterialCommunityIcons as MI } from '@expo/vector-icons';
+          import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+          import AsyncStorage from '@react-native-async-storage/async-storage';
+          import { useFonts } from 'expo-font';
+          import * as NU from '@expo-google-fonts/nunito';
+          import * as JB from '@expo-google-fonts/jetbrains-mono';
+
+          const F = 'Nunito', M = 'Mono';
+
+          // ===== TEFLON CORE (Lisp-shaped, runs on JavaScript) =====
+          const tok = s => s.match(/;[^\n]*|[()\[\]{}]|"(?:\\.|[^"\\])*"|[^\s()\[\]{}";]+/g) || [];
+          const CL = { '(': ')', '[': ']', '{': '}' };
+          const parse = src => {
+            const t = tok(src).filter(x => x[0] !== ';');
+            let i = 0;
+            const rd = () => {
+              if (i >= t.length) throw new Error('unexpected end of code');
+              const x = t[i++];
+              if (CL[x]) {
+                const items = [];
+                while (t[i] !== CL[x]) {
+                  if (i >= t.length) throw new Error('missing ' + CL[x]);
+                  items.push(rd());
+                }
+                i++;
+                return { t: 'list', items, k: x };
+              }
+              if (x === ')' || x === ']' || x === '}') throw new Error('unexpected ' + x);
+              if (x[0] === '"') return { t: 'str', v: x.slice(1, -1).replace(/\\n/g, '\n').replace(/\\"/g, '"') };
+              if (!isNaN(x)) return { t: 'num', v: +x };
+              if (x === 'true' || x === 'false') return { t: 'lit', v: x === 'true' };
+              if (x === 'nil') return { t: 'lit', v: null };
+              return { t: 'sym', v: x };
+            };
+            const out = [];
+            while (i < t.length) out.push(rd());
+            return out;
+          };
+
+          const fmt = v => v === null || v === undefined ? 'nil'
+            : typeof v === 'function' ? '<fn>'
+            : Array.isArray(v) ? '[' + v.map(fmt).join(' ') + ']'
+            : typeof v === 'object' ? '{' + Object.entries(v).map(([k, x]) => k + ' ' + fmt(x)).join(' ') + '}'
+            : typeof v === 'string' ? JSON.stringify(v) : String(v);
+          const show = v => typeof v === 'string' ? v : fmt(v);
+
+          let steps = 0;
+          const mk = (params, body, e) => (...args) => {
+            const ne = { v: {}, p: e };
+            params.forEach((p, i) => { ne.v[p.v] = args[i]; });
+            let r = null;
+            body.forEach(b => { r = ev(b, ne); });
+            return r;
+          };
+          const ev = (n, e) => {
+            if (++steps > 300000) throw new Error('step limit hit (infinite loop?)');
+            if (n.t === 'num' || n.t === 'str' || n.t === 'lit') return n.v;
+            if (n.t === 'sym') {
+              for (let sc = e; sc; sc = sc.p) if (n.v in sc.v) return sc.v[n.v];
+              throw new Error('unknown name: ' + n.v);
+            }
+            if (n.k === '[') return n.items.map(x => ev(x, e));
+            if (n.k === '{') {
+              const o = {};
+              for (let i = 0; i < n.items.length; i += 2) {
+                const k = n.items[i];
+                o[k.t === 'sym' ? k.v : show(ev(k, e))] = ev(n.items[i + 1], e);
+              }
+              return o;
+            }
+            const [h, ...a] = n.items;
+            if (!h) return null;
+            if (h.t === 'sym') {
+              switch (h.v) {
+                case 'def': {
+                  if (a[0].t === 'list') { const [nm, ...ps] = a[0].items; e.v[nm.v] = mk(ps, a.slice(1), e); return null; }
+                  e.v[a[0].v] = ev(a[1], e); return null;
+                }
+                case 'set': {
+                  for (let sc = e; sc; sc = sc.p) if (a[0].v in sc.v) { sc.v[a[0].v] = ev(a[1], e); return null; }
+                  throw new Error('unknown name: ' + a[0].v);
+                }
+                case 'fn': return mk(a[0].items, a.slice(1), e);
+                case 'if': return ev(a[0], e) ? ev(a[1], e) : (a[2] ? ev(a[2], e) : null);
+                case 'cond': {
+                  for (let i = 0; i < a.length; i += 2) if ((a[i].t === 'sym' && a[i].v === 'else') || ev(a[i], e)) return ev(a[i + 1], e);
+                  return null;
+                }
+                case 'while': while (ev(a[0], e)) a.slice(1).forEach(x => ev(x, e)); return null;
+                case 'do': { let r = null; a.forEach(x => { r = ev(x, e); }); return r; }
+                case 'let': {
+                  const ne = { v: {}, p: e };
+                  const b = a[0].items;
+                  for (let i = 0; i < b.length; i += 2) ne.v[b[i].v] = ev(b[i + 1], ne);
+                  let r = null;
+                  a.slice(1).forEach(x => { r = ev(x, ne); });
+                  return r;
+                }
+                case 'and': { let r = true; for (const x of a) { r = ev(x, e); if (!r) return r; } return r; }
+                case 'or': { let r = false; for (const x of a) { r = ev(x, e); if (r) return r; } return r; }
+              }
+            }
+            const f = ev(h, e);
+            if (typeof f !== 'function') throw new Error('not a function: ' + (h.v !== undefined ? h.v : '?'));
+            return f(...a.map(x => ev(x, e)));
+          };
+          const mkG = out => ({
+            p: null,
+            v: {
+              '+': (...a) => a.reduce((x, y) => x + y, 0),
+              '-': (a, ...r) => r.length ? r.reduce((x, y) => x - y, a) : -a,
+              '*': (...a) => a.reduce((x, y) => x * y, 1),
+              '/': (a, b) => a / b, '%': (a, b) => a % b,
+              '=': (a, b) => JSON.stringify(a) === JSON.stringify(b),
+              '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b,
+              not: a => !a, list: (...a) => a, len: a => a.length, first: a => a[0], rest: a => a.slice(1), nth: (a, i) => a[i],
+              push: (a, x) => [...a, x], concat: (...a) => [].concat(...a), slice: (a, i, j) => a.slice(i, j),
+              reverse: a => [...a].reverse(), sort: a => [...a].sort((x, y) => x > y ? 1 : x < y ? -1 : 0),
+              range: (a, b) => Array.from({ length: Math.max(0, b - a) }, (_, i) => a + i),
+              map: (f, a) => a.map(x => f(x)), filter: (f, a) => a.filter(x => f(x)),
+              reduce: (f, a, i) => a.reduce((x, y) => f(x, y), i),
+              each: (f, a) => { a.forEach(x => f(x)); return null; },
+              get: (o, k) => o[k], put: (o, k, v) => ({ ...o, [k]: v }), keys: o => Object.keys(o), vals: o => Object.values(o),
+              has: (o, k) => (Array.isArray(o) || typeof o === 'string') ? o.includes(k) : k in o,
+              str: (...a) => a.map(show).join(''),
+              print: (...a) => { out.push(a.map(show).join(' ')); return null; },
+              join: (a, d) => a.map(show).join(d), split: (s, d) => s.split(d), replace: (s, a, b) => s.split(a).join(b),
+              upper: x => x.toUpperCase(), lower: x => x.toLowerCase(), num: x => +x,
+              type: v => Array.isArray(v) ? 'list' : v === null ? 'nil' : typeof v === 'object' ? 'map' : typeof v === 'function' ? 'fn' : typeof v,
+              abs: Math.abs, sqrt: Math.sqrt, pow: Math.pow, floor: Math.floor, ceil: Math.ceil, round: Math.round,
+              min: Math.min, max: Math.max, rand: () => Math.random(), pi: Math.PI, now: () => Date.now(),
+              toast: m => { ToastAndroid.show(show(m), ToastAndroid.SHORT); return null; },
+              vibrate: ms => { Vibration.vibrate(ms || 200); return null; },
+              alert: (t, m) => { Alert.alert(show(t), m === undefined ? '' : show(m)); return null; },
+              open: u => { Linking.openURL(u).catch(() => {}); return null; },
+              share: m => { Share.share({ message: show(m) }); return null; },
+            },
+          });
+          const runTf = code => {
+            const out = []; const t0 = Date.now(); steps = 0;
+            let val = null, err = null;
+            try { const ast = parse(code); const gl = mkG(out); ast.forEach(n => { val = ev(n, gl); }); }
+            catch (e) { err = e.message; }
+            return { out, err, val, ms: Date.now() - t0 };
+          };
+          const stats = ast => {
+            let nodes = 0, depth = 0; const heads = {};
+            const w = (n, d) => {
+              nodes++; depth = Math.max(depth, d);
+              if (n.t === 'list') {
+                const h = n.items[0];
+                if (h && h.t === 'sym' && n.k === '(') heads[h.v] = (heads[h.v] || 0) + 1;
+                n.items.forEach(x => w(x, d + 1));
+              }
+            };
+            ast.forEach(n => w(n, 1));
+            return { nodes, depth, heads, forms: ast.length };
+          };
+
+          const EX = [
+            { n: 'hand-wave', c: ['; squares of 1..5', '(print "Hello from Teflon")', '(def (sq x) (* x x))', '(print (map sq (range 1 6)))'].join('\n') },
+            { n: 'function-variant', c: ['(def (fib n)', '  (if (< n 2)', '    n', '    (+ (fib (- n 1)) (fib (- n 2)))))', '(print (map fib (range 0 15)))'].join('\n') },
+            { n: 'repeat', c: ['(def total 0)', '(def i 1)', '(while (<= i 10)', '  (set total (+ total i))', '  (set i (+ i 1)))', '(print "total" total)', '(def me {name "Teflon" kind "AI-first"})', '(print me (get me "name"))'].join('\n') },
+            { n: 'android', c: ['(toast "Hi from Teflon")', '(vibrate 300)', '(alert "Teflon" "Running natively")'].join('\n') },
+          ];
+          const KEYS = [
+            ['s', '( )', '(|)'], ['s', '[ ]', '[|]'], ['s', '{ }', '{|}'], ['s', '" "', '"|"'], ['s', ';', ';'],
+            ['i', 'tag-outline', '(def |)'], ['i', 'function-variant', '(fn [|] )'], ['i', 'source-branch', '(if | )'],
+            ['i', 'alpha-x-box-outline', '(let [|] )'], ['i', 'console-line', '(print |)'],
+          ];
+          const SPEC = 'Write code in Teflon, a Lisp-like language. Everything is (head arg ...). Lists [1 2 3], maps {name "x" age 3}, strings "x", literals true false nil, comments start with ;. Forms: (def name val) (def (name a b) body...) (fn [a b] body...) (if c yes no) (cond c1 v1 c2 v2 else v3) (let [x 1 y 2] body...) (do a b) (and a b) (or a b) (set x v) (while c body...). Builtins: + - * / % = < > <= >= not list len first rest nth push concat slice sort reverse range(a,b exclusive) map(f,l) filter(f,l) reduce(f,l,init) each(f,l) get put keys vals has str print join split replace upper lower num type abs sqrt pow floor ceil round min max rand pi now. Android: toast vibrate alert open share. Reply with code only.';
+          const GUIDE = [
+            ['shape-outline', 'Everything is (head arg arg)\nOne shape, zero exceptions'],
+            ['tag-outline', '(def x 5)\n(def (add a b) (+ a b))\n(fn [a] (* a 2))'],
+            ['source-branch', '(if c yes no)\n(cond c1 v1 c2 v2 else v3)\n(and a b)  (or a b)'],
+            ['repeat', '(while c body...)\n(set x newval)\n(let [a 1] body)  (do a b)'],
+            ['database-outline', '[1 2 3]   {name "Ann" age 3}\n"text"  true false nil'],
+            ['format-list-bulleted', 'map filter reduce each range\nlen first rest nth push concat\nslice sort reverse has'],
+            ['code-braces', '(get m "k")  (put m "k" v)\nkeys vals has'],
+            ['format-text', 'str print join split replace\nupper lower num type'],
+            ['calculator-variant-outline', '+ - * / % = < > <= >= not\nabs sqrt pow floor ceil round\nmin max rand pi now'],
+            ['android', '(toast "hi")  (vibrate 200)\n(alert "title" "msg")\n(open "https://...")  (share "text")'],
+          ];
+          const SPECIAL = ['def', 'fn', 'if', 'let', 'do', 'and', 'or', 'set', 'while', 'cond'];
+          const TABS = [
+            { t: 'Write', on: 'pencil', off: 'pencil-outline' },
+            { t: 'Map', on: 'graph', off: 'graph-outline' },
+            { t: 'Run', on: 'play-circle', off: 'play-circle-outline' },
+            { t: 'Guide', on: 'book-open-variant', off: 'book-open-outline' },
+          ];
+
+          // ===== LIQUID GLASS UI + ANIMATIONS =====
+          const DIM = 'rgba(255,255,255,0.55)';
+          const T = ({ style, ...p }) => <Text {...p} style={[{ color: '#fff', fontFamily: F }, style]} />;
+          const Sheen = () => (
+            <LinearGradient pointerEvents="none" colors={['rgba(255,255,255,0.16)', 'rgba(255,255,255,0.02)']}
+              start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={StyleSheet.absoluteFill} />
+          );
+          const Glass = ({ style, children }) => (<View style={[g.glass, style]}><Sheen />{children}</View>);
+
+          const Squish = ({ onPress, onLongPress, style, children }) => {
+            const sc = useRef(new Animated.Value(1)).current;
+            const to = v => Animated.spring(sc, { toValue: v, useNativeDriver: true, speed: 50, bounciness: 10 }).start();
+            return (
+              <Pressable onPress={onPress} onLongPress={onLongPress} onPressIn={() => to(0.9)} onPressOut={() => to(1)}>
+                <Animated.View style={[style, { transform: [{ scale: sc }] }]}>{children}</Animated.View>
+              </Pressable>
+            );
+          };
+          const Rise = ({ i = 0, style, children }) => {
+            const v = useRef(new Animated.Value(0)).current;
+            useEffect(() => { Animated.spring(v, { toValue: 1, delay: Math.min(i * 70, 700), useNativeDriver: true, speed: 11, bounciness: 7 }).start(); }, []);
+            return (
+              <Animated.View style={[style, {
+                opacity: v.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1], extrapolate: 'clamp' }),
+                transform: [{ translateY: v.interpolate({ inputRange: [0, 1], outputRange: [32, 0] }) }],
+              }]}>{children}</Animated.View>
+            );
+          };
+          const Pop = ({ i = 0, style, children }) => {
+            const v = useRef(new Animated.Value(0)).current;
+            useEffect(() => { Animated.spring(v, { toValue: 1, delay: Math.min(i * 45, 700), useNativeDriver: true, speed: 14, bounciness: 14 }).start(); }, []);
+            return (
+              <Animated.View style={[style, {
+                opacity: v.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1], extrapolate: 'clamp' }),
+                transform: [{ scale: v.interpolate({ inputRange: [0, 1], outputRange: [0.5, 1] }) }],
+              }]}>{children}</Animated.View>
+            );
+          };
+
+          const IBtn = ({ icon, onPress, big }) => (
+            <Squish onPress={onPress} style={[g.ibtn, big && g.ibig]}>
+              <Sheen />
+              <MI name={icon} size={big ? 28 : 24} color="#fff" />
+            </Squish>
+          );
+          const GChip = ({ label, icon, onPress, onLongPress }) => (
+            <Squish onPress={onPress} onLongPress={onLongPress} style={g.chip}>
+              {icon ? <MI name={icon} size={18} color="#fff" /> : null}
+              {label !== undefined && label !== '' ? <T style={g.chipT}>{label}</T> : null}
+            </Squish>
+          );
+          const Sec = ({ icon }) => (
+            <View style={g.secRow}><MI name={icon} size={20} color={DIM} /><View style={g.line} /></View>
+          );
+
+          const Orb = ({ x, y, r, d }) => {
+            const a = useRef(new Animated.Value(0)).current;
+            useEffect(() => {
+              Animated.loop(Animated.sequence([
+                Animated.timing(a, { toValue: 1, duration: d, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+                Animated.timing(a, { toValue: 0, duration: d, easing: Easing.inOut(Easing.sin), useNativeDriver: true }),
+              ])).start();
+            }, []);
+            return (
+              <Animated.View pointerEvents="none" style={{
+                position: 'absolute', left: x - r, top: y - r, width: r * 2, height: r * 2,
+                transform: [
+                  { translateX: a.interpolate({ inputRange: [0, 1], outputRange: [-40, 40] }) },
+                  { translateY: a.interpolate({ inputRange: [0, 1], outputRange: [30, -30] }) },
+                ],
+              }}>
+                {[1, 0.82, 0.64, 0.48, 0.34, 0.22].map((k, i) => (
+                  <View key={i} style={{ position: 'absolute', left: r - r * k, top: r - r * k, width: 2 * r * k, height: 2 * r * k, borderRadius: r * k, backgroundColor: 'rgba(255,255,255,0.035)' }} />
+                ))}
+              </Animated.View>
+            );
+          };
+          const Bg = () => (
+            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+              <Orb x={60} y={170} r={230} d={7000} /><Orb x={340} y={560} r={270} d={9000} /><Orb x={110} y={950} r={250} d={8000} />
+            </View>
+          );
+          const Head = ({ icon, t }) => (
+            <Rise i={0} style={{ marginBottom: 18, flexDirection: 'row', alignItems: 'center', gap: 14 }}>
+              <View style={g.badge}><Sheen /><MI name={icon} size={28} color="#fff" /></View>
+              <T style={g.h1}>{t}</T>
+            </Rise>
+          );
+          const Screen = ({ children }) => {
+            const ins = useSafeAreaInsets();
+            return (
+              <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}
+                contentContainerStyle={{ paddingTop: ins.top + 14, paddingHorizontal: 18, paddingBottom: ins.bottom + 210 }}>
+                {children}
+              </ScrollView>
+            );
+          };
+
+          const Lens = ({ code }) => {
+            const parts = code.match(/;[^\n]*|"(?:\\.|[^"\\])*"|[()\[\]{}]|\s+|[^\s()\[\]{}";]+/g) || [];
+            const st = p => p[0] === ';' ? { color: 'rgba(255,255,255,0.35)' }
+              : p[0] === '"' ? { color: 'rgba(255,255,255,0.7)' }
+              : /^[()\[\]{}]$/.test(p) ? { color: 'rgba(255,255,255,0.4)' }
+              : p.trim() === '' ? null
+              : !isNaN(p) ? { color: '#fff' }
+              : SPECIAL.includes(p) ? { color: '#fff', backgroundColor: 'rgba(255,255,255,0.18)' }
+              : { color: 'rgba(255,255,255,0.85)' };
+            return <Text selectable style={g.lens}>{parts.map((p, i) => <Text key={i} style={st(p)}>{p}</Text>)}</Text>;
+          };
+          const Node = ({ n, d, i = 0 }) => {
+            const wrap = { alignSelf: 'flex-start', maxWidth: '100%' };
+            if (n.t !== 'list') {
+              const label = n.t === 'str' ? '"' + n.v + '"' : (n.v === null ? 'nil' : String(n.v));
+              const a = n.t === 'num' ? 0.95 : n.t === 'str' ? 0.7 : n.t === 'sym' ? 0.5 : 0.8;
+              return (
+                <Pop i={i + d * 2} style={wrap}>
+                  <View style={[g.leaf, { borderColor: 'rgba(255,255,255,' + a + ')', borderStyle: n.t === 'lit' ? 'dashed' : 'solid' }]}>
+                    <Text style={{ color: 'rgba(255,255,255,' + a + ')', fontFamily: M }}>{label}</Text>
+                  </View>
+                </Pop>
+              );
+            }
+            const [h, ...rest] = n.items;
+            const hd = n.k === '(' && h && h.t === 'sym';
+            return (
+              <Pop i={i + d * 2} style={wrap}>
+                <View style={[g.bub, { backgroundColor: 'rgba(255,255,255,' + (0.05 + 0.035 * (d % 4)) + ')' }]}>
+                  <View style={g.tag}><Text style={g.tagTx}>{hd ? h.v : (n.k === '[' ? '[ ]' : n.k === '{' ? '{ }' : '( )')}</Text></View>
+                  <View style={g.kids}>
+                    {(hd ? rest : n.items).map((x, k) => <Node key={k} n={x} d={d + 1} i={k} />)}
+                  </View>
+                </View>
+              </Pop>
+            );
+          };
+
+          const Write = ({ code, setCode, run, st, saved, persist }) => {
+            const [name, setName] = useState('');
+            const [sel, setSel] = useState({ start: 0, end: 0 });
+            const [force, setForce] = useState(null);
+            const ins = tx => {
+              const i = tx.indexOf('|'), t = tx.replace('|', '');
+              const a = Math.min(sel.start, code.length), b = Math.min(sel.end, code.length);
+              const p = a + (i < 0 ? t.length : i);
+              setCode(code.slice(0, a) + t + code.slice(b));
+              setSel({ start: p, end: p }); setForce({ start: p, end: p });
+            };
+            return (
+              <Screen>
+                <Head icon="pencil" t="Write" />
+                <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={{ marginBottom: 12 }}>
+                  {EX.map((e, k) => <Pop key={e.n} i={k + 1}><GChip icon={e.n} onPress={() => setCode(e.c)} /></Pop>)}
+                </ScrollView>
+                <Rise i={1}>
+                  <Glass style={{ padding: 4 }}>
+                    <TextInput value={code} onChangeText={t => { setForce(null); setCode(t); }}
+                      onSelectionChange={e => { setSel(e.nativeEvent.selection); setForce(null); }}
+                      selection={force || undefined} multiline autoCapitalize="none" autoCorrect={false} spellCheck={false}
+                      cursorColor="#ffffff" selectionColor="rgba(255,255,255,0.35)"
+                      textAlignVertical="top" style={g.input} placeholder="(print ...)" placeholderTextColor="rgba(255,255,255,0.3)" />
+                  </Glass>
+                </Rise>
+                <Rise i={2}>
+                  <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }}>
+                    {KEYS.map(([k, l, t]) => (
+                      <Squish key={l} onPress={() => ins(t)} style={g.key}>
+                        {k === 's' ? <Text style={g.keyT}>{l}</Text> : <MI name={l} size={20} color="#fff" />}
+                      </Squish>
+                    ))}
+                  </ScrollView>
+                  <View style={[g.rowW, { marginTop: 12 }]}>
+                    <GChip icon="counter" label={'~' + Math.ceil(code.length / 4)} />
+                    <GChip icon="format-list-numbered" label={String(st.forms)} />
+                    <GChip icon="family-tree" label={String(st.nodes)} />
+                    <GChip icon="layers-outline" label={String(st.depth)} />
+                  </View>
+                </Rise>
+                <Rise i={3}>
+                  <View style={g.row}>
+                    <IBtn icon="play" big onPress={run} />
+                    <IBtn icon="share-variant-outline" onPress={() => Share.share({ message: code })} />
+                    <IBtn icon="delete-outline" onPress={() => setCode('')} />
+                  </View>
+                </Rise>
+                <Rise i={4}>
+                  <View style={g.saveRow}>
+                    <View style={g.nameWrap}>
+                      <MI name="tag-outline" size={20} color={DIM} />
+                      <TextInput value={name} onChangeText={setName} placeholder="..." placeholderTextColor="rgba(255,255,255,0.35)" style={g.nameIn} />
+                    </View>
+                    <IBtn icon="content-save-outline" onPress={() => { if (name.trim()) { persist({ ...saved, [name.trim()]: code }); setName(''); } }} />
+                  </View>
+                  <View style={g.rowW}>
+                    {Object.keys(saved).map(k => (
+                      <GChip key={k} icon="file-code-outline" label={k} onPress={() => setCode(saved[k])}
+                        onLongPress={() => { const c = { ...saved }; delete c[k]; persist(c); }} />
+                    ))}
+                  </View>
+                </Rise>
+              </Screen>
+            );
+          };
+
+          const MapV = ({ code, st }) => {
+            let ast = [], err = null;
+            try { ast = parse(code); } catch (e) { err = e.message; }
+            const tiles = [['format-list-numbered', st.forms], ['family-tree', st.nodes], ['layers-outline', st.depth], ['counter', '~' + Math.ceil(code.length / 4)]];
+            return (
+              <Screen>
+                <Head icon="graph" t="Map" />
+                <View style={g.grid}>
+                  {tiles.map(([ic, v], n) => (
+                    <Rise key={ic} i={n + 1} style={g.tileW}>
+                      <Glass style={g.tile}><MI name={ic} size={22} color={DIM} /><T style={g.big}>{v}</T></Glass>
+                    </Rise>
+                  ))}
+                </View>
+                {err && <Glass style={g.pad}><Text style={g.mono}>{err}</Text></Glass>}
+                <Rise i={5}>
+                  <Sec icon="star-outline" />
+                  <View style={g.rowW}>
+                    {Object.entries(st.heads).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => <GChip key={k} label={k + '  x' + v} />)}
+                  </View>
+                </Rise>
+                <Rise i={6}>
+                  <Sec icon="eye-outline" />
+                  <Glass style={g.pad}><Lens code={code} /></Glass>
+                </Rise>
+                <Sec icon="file-tree-outline" />
+                {ast.map((n, i) => <View key={i} style={{ marginBottom: 10 }}><Node n={n} d={0} i={i} /></View>)}
+              </Screen>
+            );
+          };
+
+          const RunV = ({ res, run }) => (
+            <Screen>
+              <Head icon="play-circle-outline" t="Run" />
+              {!res && <Rise i={1} style={{ alignItems: 'center', marginTop: 60 }}><MI name="console-line" size={72} color="rgba(255,255,255,0.25)" /></Rise>}
+              {res && (
+                <View>
+                  <Rise i={1}>
+                    <View style={g.rowW}>
+                      <GChip icon={res.err ? 'alert-circle-outline' : 'check-circle-outline'} />
+                      <GChip icon="timer-outline" label={res.ms + ' ms'} />
+                      <GChip icon="format-align-left" label={String(res.out.length)} />
+                    </View>
+                  </Rise>
+                  <Rise i={2}>
+                    <Glass style={[g.pad, { backgroundColor: 'rgba(0,0,0,0.45)' }]}>
+                      {res.out.map((l, i) => <Rise key={i} i={i + 3}><Text selectable style={g.mono}>{l}</Text></Rise>)}
+                      {!res.err && res.val !== null && <Rise i={res.out.length + 3}><Text selectable style={[g.mono, { color: DIM }]}>{'-> ' + fmt(res.val)}</Text></Rise>}
+                      {res.err && <Rise i={3}><Text selectable style={g.mono}>{'x ' + res.err}</Text></Rise>}
+                      {!res.out.length && !res.err && res.val === null && <MI name="check" size={24} color={DIM} />}
+                    </Glass>
+                  </Rise>
+                </View>
+              )}
+              <Rise i={3}>
+                <View style={g.row}>
+                  <IBtn icon="replay" big onPress={run} />
+                  {res && <IBtn icon="share-variant-outline" onPress={() => Share.share({ message: res.out.join('\n') || fmt(res.val) })} />}
+                </View>
+              </Rise>
+            </Screen>
+          );
+
+          const GuideV = () => (
+            <Screen>
+              <Head icon="book-open-variant" t="Guide" />
+              <Rise i={1}><View style={g.row}><IBtn icon="robot-outline" big onPress={() => Share.share({ message: SPEC })} /></View></Rise>
+              {GUIDE.map(([ic, c], n) => (
+                <Rise key={ic} i={n + 2}>
+                  <Glass style={[g.pad, { marginBottom: 12, flexDirection: 'row', alignItems: 'center', gap: 14 }]}>
+                    <View style={g.art}><MI name={ic} size={24} color="#fff" /></View>
+                    <Text style={[g.code, { flex: 1 }]}>{c}</Text>
+                  </Glass>
+                </Rise>
+              ))}
+            </Screen>
+          );
+
+          const NavItem = ({ t, on, onPress }) => {
+            const sc = useRef(new Animated.Value(1)).current;
+            useEffect(() => {
+              if (on) { sc.setValue(0.6); Animated.spring(sc, { toValue: 1, useNativeDriver: true, speed: 14, bounciness: 18 }).start(); }
+            }, [on]);
+            return (
+              <Pressable onPress={onPress} style={g.navItem}>
+                <Animated.View style={{ transform: [{ scale: sc }] }}>
+                  <MI name={on ? t.on : t.off} size={28} color={on ? '#fff' : DIM} />
+                </Animated.View>
+              </Pressable>
+            );
+          };
+          const Nav = ({ i, go, tgt, bottom, hide }) => {
+            const [rw, setRw] = useState(0);
+            const x = useRef(new Animated.Value(0)).current;
+            const iw = rw ? (rw - 12) / 4 : 0;
+            useEffect(() => { Animated.spring(x, { toValue: i * iw, useNativeDriver: true, speed: 12, bounciness: 12 }).start(); }, [i, iw]);
+            return (
+              <Animated.View style={[g.navWrap, { bottom, transform: [{ translateY: hide.interpolate({ inputRange: [0, 1], outputRange: [0, 170] }) }] }]}>
+                <BlurView blurTarget={tgt} blurMethod="dimezisBlurView" experimentalBlurMethod="dimezisBlurView" intensity={60} tint="dark" style={g.nav}>
+                  <Sheen />
+                  <View style={g.navRow} onLayout={e => setRw(e.nativeEvent.layout.width)}>
+                    {iw > 0 && <Animated.View style={[g.navPill, { width: iw, transform: [{ translateX: x }] }]} />}
+                    {TABS.map((t, k) => <NavItem key={t.t} t={t} on={i === k} onPress={() => go(k)} />)}
+                  </View>
+                </BlurView>
+              </Animated.View>
+            );
+          };
+          const Mini = ({ res, run, goRun, tgt, bottom, hide }) => {
+            const enter = useRef(new Animated.Value(0)).current;
+            const bump = useRef(new Animated.Value(1)).current;
+            const shake = useRef(new Animated.Value(0)).current;
+            const prog = useRef(new Animated.Value(1)).current;
+            const first = useRef(true);
+            useEffect(() => { Animated.spring(enter, { toValue: 1, delay: 250, useNativeDriver: true, speed: 9, bounciness: 10 }).start(); }, []);
+            useEffect(() => {
+              if (first.current) { first.current = false; return; }
+              if (!res) return;
+              bump.setValue(0.93);
+              Animated.spring(bump, { toValue: 1, useNativeDriver: true, speed: 12, bounciness: 18 }).start();
+              prog.setValue(0);
+              Animated.timing(prog, { toValue: 1, duration: 900, easing: Easing.out(Easing.cubic), useNativeDriver: false }).start();
+              if (res.err) Animated.sequence([-12, 12, -9, 9, -4, 0].map(v => Animated.timing(shake, { toValue: v, duration: 55, useNativeDriver: true }))).start();
+            }, [res]);
+            const title = !res ? 'Teflon' : res.err ? res.err : (res.out[0] || (res.val !== null ? fmt(res.val) : 'ok'));
+            const ty = Animated.add(enter.interpolate({ inputRange: [0, 1], outputRange: [180, 0] }), hide.interpolate({ inputRange: [0, 1], outputRange: [0, 260] }));
+            return (
+              <Animated.View style={[g.barWrap, { bottom, transform: [{ translateY: ty }, { translateX: shake }, { scale: bump }] }]}>
+                <BlurView blurTarget={tgt} blurMethod="dimezisBlurView" experimentalBlurMethod="dimezisBlurView" intensity={60} tint="dark" style={g.bar}>
+                  <Sheen />
+                  <Pressable onPress={goRun} style={g.barIn}>
+                    <View style={g.art}><MI name={res && res.err ? 'alert-circle-outline' : 'code-braces'} size={22} color="#fff" /></View>
+                    <View style={{ flex: 1 }}>
+                      <T numberOfLines={1} style={g.mt}>{title}</T>
+                      {res && !res.err && (
+                        <View style={g.subRow}>
+                          <MI name="timer-outline" size={14} color={DIM} /><T style={g.ms}>{res.ms}</T>
+                          <MI name="format-align-left" size={14} color={DIM} /><T style={g.ms}>{res.out.length}</T>
+                        </View>
+                      )}
+                    </View>
+                    <Squish onPress={run} style={g.round}><MI name="play" size={22} color="#fff" /></Squish>
+                  </Pressable>
+                  <Animated.View pointerEvents="none" style={[g.progress, {
+                    width: prog.interpolate({ inputRange: [0, 1], outputRange: ['0%', '100%'] }),
+                    opacity: prog.interpolate({ inputRange: [0, 0.85, 1], outputRange: [1, 1, 0] }),
+                  }]} />
+                </BlurView>
+              </Animated.View>
+            );
+          };
+
+          function Shell() {
+            const ins = useSafeAreaInsets();
+            const tgt = useRef(null);
+            const tv = useRef(new Animated.Value(0)).current;
+            const hide = useRef(new Animated.Value(0)).current;
+            const [i, setI] = useState(0);
+            const [code, setCode] = useState(EX[0].c);
+            const [res, setRes] = useState(null);
+            const [saved, setSaved] = useState({});
+            const [ready, setReady] = useState(false);
+            useEffect(() => {
+              const a = Keyboard.addListener('keyboardDidShow', () => Animated.timing(hide, { toValue: 1, duration: 220, useNativeDriver: true }).start());
+              const b = Keyboard.addListener('keyboardDidHide', () => Animated.timing(hide, { toValue: 0, duration: 260, useNativeDriver: true }).start());
+              return () => { a.remove(); b.remove(); };
+            }, []);
+            useEffect(() => { tv.setValue(0); Animated.spring(tv, { toValue: 1, useNativeDriver: true, speed: 14, bounciness: 6 }).start(); }, [i]);
+            useEffect(() => {
+              (async () => {
+                try {
+                  const c = await AsyncStorage.getItem('tf.code'); if (c !== null) setCode(c);
+                  const sv = await AsyncStorage.getItem('tf.saved'); if (sv) setSaved(JSON.parse(sv));
+                } catch (e) {}
+                setReady(true);
+              })();
+            }, []);
+            useEffect(() => { if (ready) AsyncStorage.setItem('tf.code', code).catch(() => {}); }, [code, ready]);
+            const persist = sv => { setSaved(sv); AsyncStorage.setItem('tf.saved', JSON.stringify(sv)).catch(() => {}); };
+            const st = useMemo(() => {
+              try { return stats(parse(code)); } catch (e) { return { forms: 0, nodes: 0, depth: 0, heads: {} }; }
+            }, [code]);
+            const run = () => { Vibration.vibrate(10); setRes(runTf(code)); };
+            const go = k => { if (k !== i) Vibration.vibrate(8); setI(k); };
+            const Tgt = BlurTargetView || View;
+            const navB = ins.bottom + 12;
+            return (
+              <View style={{ flex: 1, backgroundColor: '#000' }}>
+                <StatusBar style="light" />
+                <Tgt ref={tgt} style={StyleSheet.absoluteFill}>
+                  <Bg />
+                  <Animated.View style={{
+                    flex: 1,
+                    opacity: tv.interpolate({ inputRange: [0, 0.5, 1], outputRange: [0, 1, 1], extrapolate: 'clamp' }),
+                    transform: [
+                      { translateY: tv.interpolate({ inputRange: [0, 1], outputRange: [26, 0] }) },
+                      { scale: tv.interpolate({ inputRange: [0, 1], outputRange: [0.97, 1] }) },
+                    ],
+                  }}>
+                    {i === 0 && <Write code={code} setCode={setCode} run={run} st={st} saved={saved} persist={persist} />}
+                    {i === 1 && <MapV code={code} st={st} />}
+                    {i === 2 && <RunV res={res} run={run} />}
+                    {i === 3 && <GuideV />}
+                  </Animated.View>
+                </Tgt>
+                <Mini res={res} run={() => { run(); setI(2); }} goRun={() => go(2)} tgt={BlurTargetView ? tgt : undefined} bottom={navB + 80} hide={hide} />
+                <Nav i={i} go={go} tgt={BlurTargetView ? tgt : undefined} bottom={navB} hide={hide} />
+              </View>
+            );
+          }
+
+          export default function App() {
+            const [fl, fe] = useFonts({ Nunito: NU.Nunito_800ExtraBold, Mono: JB.JetBrainsMono_700Bold });
+            if (!fl && !fe) return null;
+            return (<SafeAreaProvider><Shell /></SafeAreaProvider>);
+          }
+
+          const LN = 'rgba(255,255,255,0.18)';
+          const RIM = 'rgba(255,255,255,0.38)';
+          const g = StyleSheet.create({
+            glass: { borderRadius: 28, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, backgroundColor: 'rgba(255,255,255,0.05)' },
+            pad: { padding: 16 },
+            ibtn: { width: 54, height: 54, borderRadius: 27, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, backgroundColor: 'rgba(255,255,255,0.07)', alignItems: 'center', justifyContent: 'center' },
+            ibig: { width: 66, height: 54, borderRadius: 27, backgroundColor: 'rgba(255,255,255,0.2)', borderColor: 'rgba(255,255,255,0.4)' },
+            chip: { flexDirection: 'row', alignItems: 'center', gap: 7, borderRadius: 22, borderWidth: 1, borderColor: LN, backgroundColor: 'rgba(255,255,255,0.07)', paddingHorizontal: 14, paddingVertical: 9, marginRight: 8, minHeight: 40 },
+            chipT: { fontSize: 14 },
+            badge: { width: 56, height: 56, borderRadius: 28, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, backgroundColor: 'rgba(255,255,255,0.07)', alignItems: 'center', justifyContent: 'center' },
+            h1: { fontSize: 36 },
+            secRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 18, marginBottom: 8 },
+            line: { flex: 1, height: 1, backgroundColor: LN },
+            input: { minHeight: 260, color: '#fff', fontFamily: M, fontSize: 15, padding: 14 },
+            key: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', minWidth: 48, backgroundColor: 'rgba(255,255,255,0.08)', borderWidth: 1, borderColor: LN, borderRadius: 18, paddingHorizontal: 14, paddingVertical: 9, marginRight: 8 },
+            keyT: { color: '#fff', fontFamily: M, fontSize: 16 },
+            row: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginVertical: 10, alignItems: 'center' },
+            rowW: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 8, marginVertical: 8 },
+            saveRow: { flexDirection: 'row', gap: 10, alignItems: 'center', marginTop: 4 },
+            nameWrap: { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8, height: 54, borderRadius: 27, borderWidth: 1, borderColor: LN, backgroundColor: 'rgba(255,255,255,0.06)', paddingHorizontal: 16 },
+            nameIn: { flex: 1, color: '#fff', fontFamily: F, height: 54 },
+            grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginBottom: 10 },
+            tileW: { width: '48%' },
+            tile: { padding: 16, gap: 4 },
+            big: { fontSize: 38 },
+            bub: { borderRadius: 22, padding: 8, alignSelf: 'flex-start', maxWidth: '100%', borderWidth: 1, borderColor: LN },
+            tag: { alignSelf: 'flex-start', backgroundColor: 'rgba(255,255,255,0.2)', borderRadius: 14, paddingHorizontal: 10, paddingVertical: 2, marginBottom: 6 },
+            tagTx: { color: '#fff', fontFamily: M },
+            kids: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+            leaf: { borderWidth: 1.5, borderRadius: 14, paddingHorizontal: 9, paddingVertical: 3 },
+            mono: { color: '#fff', fontFamily: M, fontSize: 15, marginBottom: 3 },
+            code: { fontFamily: M, color: 'rgba(255,255,255,0.8)' },
+            lens: { fontFamily: M, fontSize: 14, color: '#fff', lineHeight: 22 },
+            navWrap: { position: 'absolute', left: 16, right: 16 },
+            nav: { height: 72, borderRadius: 36, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, justifyContent: 'center' },
+            navRow: { flexDirection: 'row', height: 70, paddingHorizontal: 6, paddingVertical: 6 },
+            navPill: { position: 'absolute', left: 6, top: 6, height: 58, borderRadius: 29, backgroundColor: 'rgba(255,255,255,0.16)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.32)' },
+            navItem: { flex: 1, height: 58, alignItems: 'center', justifyContent: 'center' },
+            barWrap: { position: 'absolute', left: 16, right: 16 },
+            bar: { height: 64, borderRadius: 32, overflow: 'hidden', borderWidth: 1, borderColor: LN, borderTopColor: RIM, justifyContent: 'center' },
+            barIn: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 10 },
+            subRow: { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 2 },
+            progress: { position: 'absolute', left: 0, bottom: 0, height: 3, backgroundColor: '#fff' },
+            art: { width: 44, height: 44, borderRadius: 14, backgroundColor: 'rgba(255,255,255,0.12)', borderWidth: 1, borderColor: LN, alignItems: 'center', justifyContent: 'center' },
+            mt: { fontSize: 16 },
+            ms: { fontSize: 12, color: DIM, marginRight: 8 },
+            round: { width: 44, height: 44, borderRadius: 22, backgroundColor: 'rgba(255,255,255,0.14)', borderWidth: 1, borderColor: 'rgba(255,255,255,0.3)', alignItems: 'center', justifyContent: 'center' },
+          });
+          EOF
+          npx expo prebuild --platform android
+      - name: Build APK
+        run: cd app/android && ./gradlew assembleRelease --no-daemon
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          files: app/android/app/build/outputs/apk/release/app-release.apk
